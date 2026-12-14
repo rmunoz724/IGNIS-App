@@ -9,9 +9,28 @@ require('dotenv').config();
 const app = express();
 app.set('trust proxy', 1);
 
-mongoose.connect(process.env.MONGO_URI)
-    .then(() => console.log('Conectado a la BD (MongoDB Atlas)'))
-    .catch(err => console.error('Error conectando a la BD:', err));
+// Conexión a MongoDB Atlas reutilizable en entornos serverless (Vercel)
+let cachedDbPromise = null;
+async function conectarBD() {
+    if (mongoose.connection.readyState === 1) {
+        return mongoose.connection;
+    }
+    if (!cachedDbPromise) {
+        cachedDbPromise = mongoose.connect(process.env.MONGO_URI, {
+            serverSelectionTimeoutMS: 8000
+        }).then((conn) => {
+            console.log('Conectado a la BD (MongoDB Atlas)');
+            return conn;
+        }).catch((err) => {
+            cachedDbPromise = null;
+            console.error('Error conectando a la BD:', err);
+            throw err;
+        });
+    }
+    return cachedDbPromise;
+}
+
+conectarBD().catch(() => {});
 
 const reporteSchema = new mongoose.Schema({
     latitud: { type: Number, required: true },
@@ -19,7 +38,7 @@ const reporteSchema = new mongoose.Schema({
     descripcion: { type: String, required: true },
     fecha: { type: Date, default: Date.now }
 });
-const Reporte = mongoose.model('Reporte', reporteSchema);
+const Reporte = mongoose.models.Reporte || mongoose.model('Reporte', reporteSchema);
 
 app.use(helmet());
 app.use(cors());
@@ -28,11 +47,23 @@ app.use(express.json());
 const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
     message: "Demasiadas peticiones."
 });
 app.use('/api/', apiLimiter);
 
-app.get('/api/reportes', async (req, res) => {
+// Middleware para asegurar conexión activa a BD antes de consultar/guardar reportes
+async function asegurarBD(req, res, next) {
+    try {
+        await conectarBD();
+        next();
+    } catch (error) {
+        res.status(500).json({ mensaje: 'Error de conexión con la base de datos.' });
+    }
+}
+
+app.get('/api/reportes', asegurarBD, async (req, res) => {
     try {
         const listaReportes = await Reporte.find().sort({ fecha: -1 }).limit(50);
         res.status(200).json(listaReportes);
@@ -41,7 +72,7 @@ app.get('/api/reportes', async (req, res) => {
     }
 });
 
-app.post('/api/reportes', [
+app.post('/api/reportes', asegurarBD, [
     body('latitud').isFloat({ min: -90, max: 90 }),
     body('longitud').isFloat({ min: -180, max: 180 }),
     body('descripcion').trim().escape().isLength({ max: 255 })
@@ -62,13 +93,11 @@ app.post('/api/reportes', [
 // --- ENDPOINT DEL CHATBOT CON IA (GEMINI) ---
 
 app.post('/api/chat', async (req, res) => {
-    // 1. Declarar 'inicio' al principio para que exista en el bloque catch si algo falla
-    const inicio = Date.now(); 
+    const inicio = Date.now();
 
     try {
         const { mensaje } = req.body;
 
-        // 2. Validar mensaje recibido
         if (
             typeof mensaje !== 'string' ||
             mensaje.trim().length === 0 ||
@@ -79,7 +108,6 @@ app.post('/api/chat', async (req, res) => {
             });
         }
 
-        // 3. Obtener API Key desde variables de entorno
         const apiKey = process.env.GEMINI_API_KEY;
 
         if (!apiKey) {
@@ -89,7 +117,6 @@ app.post('/api/chat', async (req, res) => {
             });
         }
 
-        // 4. URL apuntando correctamente a gemini-3.8-flash
         const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent';
 
         const payload = {
@@ -100,25 +127,25 @@ app.post('/api/chat', async (req, res) => {
                     incendios y emergencias.
 
                     Tus funciones son:
-                    - Orientar a las personas ante emergencias.
-                    - Entregar recomendaciones generales de seguridad.
-                    - Explicar medidas preventivas frente a incendios.
-                    - Orientar sobre evacuaciones de manera responsable.
+- Orientar a las personas ante emergencias.
+- Entregar recomendaciones generales de seguridad.
+- Explicar medidas preventivas frente a incendios.
+- Orientar sobre evacuaciones de manera responsable.
 
                     REGLAS IMPORTANTES:
-                    - Responde siempre en español.
-                    - Sé claro, breve y directo.
-                    - Utiliza un máximo de 3 oraciones cuando sea posible.
-                    - No inventes información sobre incendios activos.
-                    - No afirmes que conoces la ubicación de un incendio
+- Responde siempre en español.
+- Sé claro, breve y directo.
+- Utiliza un máximo de 3 oraciones cuando sea posible.
+- No inventes información sobre incendios activos.
+- No afirmes que conoces la ubicación de un incendio
                       si no tienes datos verificados.
-                    - Nunca recomiendes acercarse a un incendio.
-                    - Ante peligro inmediato, indica seguir instrucciones
+- Nunca recomiendes acercarse a un incendio.
+- Ante peligro inmediato, indica seguir instrucciones
                       de las autoridades y contactar a los servicios
                       de emergencia correspondientes.
-                    - No sustituyas las instrucciones de SENAPRED,
+- No sustituyas las instrucciones de SENAPRED,
                       CONAF ni Bomberos.
-                    - Si la consulta no está relacionada con emergencias,
+- Si la consulta no está relacionada con emergencias,
                       incendios o prevención, explica amablemente
                       el propósito de IGNIS.`
                 }]
@@ -141,7 +168,6 @@ app.post('/api/chat', async (req, res) => {
 
         console.log('[CHAT] Enviando solicitud a Gemini:', new Date().toISOString());
 
-        // 5. Enviar solicitud a Gemini
         const response = await fetch(url, {
             method: 'POST',
             headers: {
@@ -149,17 +175,16 @@ app.post('/api/chat', async (req, res) => {
                 'x-goog-api-key': apiKey
             },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(90000)
+            signal: AbortSignal.timeout(9000)
         });
 
         console.log('[CHAT] Respuesta recibida:', {
             status: response.status,
             tiempo: `${Date.now() - inicio} ms`
         });
-        
+
         const data = await response.json();
 
-        // 6. Manejar errores de Gemini
         if (!response.ok) {
             console.error('Error de Gemini:', {
                 status: response.status,
@@ -171,7 +196,6 @@ app.post('/api/chat', async (req, res) => {
             });
         }
 
-        // 7. Extraer respuesta generada
         const respuestaIA = data.candidates?.[0]?.content?.parts
             ?.map(part => part.text || '')
             .join('')
@@ -183,7 +207,6 @@ app.post('/api/chat', async (req, res) => {
             });
         }
 
-        // 8. Devolver respuesta al frontend
         res.status(200).json({
             respuesta: respuestaIA
         });
@@ -201,7 +224,12 @@ app.post('/api/chat', async (req, res) => {
     }
 });
 
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => {
-    console.log(`Servidor I.G.N.I.S. corriendo seguro en el puerto ${PORT}`);
-});
+// Solo iniciar servidor escuchando puerto si se ejecuta directamente (ej. node server.js)
+if (require.main === module) {
+    const PORT = process.env.PORT || 10000;
+    app.listen(PORT, () => {
+        console.log(`Servidor I.G.N.I.S. corriendo seguro en el puerto ${PORT}`);
+    });
+}
+
+module.exports = app;
